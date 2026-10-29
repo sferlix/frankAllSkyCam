@@ -181,3 +181,25 @@ def test_features_are_reported_before_calibration(tmp_path, no_static_mask):
     none = {}
     sc.analyze_sky_robust(path, 0.65, 0.4, 30, moon_brightness=0.2, features=none, **DARK)  # no exposure
     assert none == {}
+
+
+def test_starry_fraction_counts_sky_squares_with_a_star():
+    import numpy as np
+    from frankAllSkyCam import starscalc as sc
+    gray = np.full((256, 256), 30, np.uint8)
+    sky = np.full((256, 256), 255, np.uint8)
+    assert sc._starry_fraction(gray, sky) == 0.0
+    for y, x in ((32, 32), (32, 96), (96, 32)):
+        gray[y - 1:y + 2, x - 1:x + 2] = 80
+    assert sc._starry_fraction(gray, sky) == 3 / 16.0
+    assert sc._starry_fraction(gray, np.zeros_like(sky)) is None
+
+
+def test_starry_correction_only_where_the_moon_leaves_stars_and_once_calibrated():
+    from frankAllSkyCam import starscalc as sc
+    cal = dict(clear_rate=0.65, moon_rate_coeff=15.9, clear_starry_fraction=0.9)
+    # moonless, half the sky starry: overcast-looking 100% moves halfway toward ~44%
+    assert sc._starry_correction(100.0, 0.5, 0.0, cal) == pytest.approx(0.5 * 100 + 0.5 * 100 * (1 - 0.5 / 0.9), abs=0.1)
+    assert sc._starry_correction(100.0, 0.5, 0.3, cal) == 100.0          # bright Moon: no stars to judge by
+    assert sc._starry_correction(100.0, None, 0.0, cal) == 100.0
+    assert sc._starry_correction(100.0, 0.5, 0.0, dict(cal, clear_starry_fraction=None)) == 100.0

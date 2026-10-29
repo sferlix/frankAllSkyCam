@@ -200,3 +200,57 @@ def test_denoise_is_not_weakened_by_dark_foreground(monkeypatch):
     smooth = ds.stretch(dark, 0.20, np.ones(3))
     sky = (slice(None), slice(170, None))
     assert _grain(smooth[sky]) < 0.75 * _grain(plain[sky])
+
+
+def test_stretch_target_rises_with_the_moon():
+    assert ds.stretch_target(0.15, 0.25, None) == 0.15
+    assert ds.stretch_target(0.15, 0.25, 0.0) == 0.15
+    assert ds.stretch_target(0.15, None, 0.5) == 0.15
+    half = ds.stretch_target(0.15, 0.25, ds.MOONLIT_STRETCH_FULL_BRIGHTNESS / 2)
+    assert abs(half - 0.20) < 1e-9
+    assert ds.stretch_target(0.15, 0.25, 0.6) == 0.25
+
+
+def test_moonlit_frame_is_brighter_than_with_the_night_setting(tmp_path):
+    a = _write(tmp_path, (40, 32, 20), "a.jpg")
+    b = _write(tmp_path, (40, 32, 20), "b.jpg")
+    assert ds.applyToFile(a, str(tmp_path), 0.15, True, -40.0, now=1000.0, moon_brightness=0.3)
+    os.remove(tmp_path / ds.STATE_FILE)
+    assert ds.applyToFile(b, str(tmp_path), 0.15, True, -40.0, now=1000.0, moon_brightness=0.3,
+                          moonlit_target=0.25)
+    ga = cv2.cvtColor(cv2.imread(a), cv2.COLOR_BGR2GRAY)[100, 100]
+    gb = cv2.cvtColor(cv2.imread(b), cv2.COLOR_BGR2GRAY)[100, 100]
+    assert int(gb) > int(ga) + 15
+
+
+def test_moonlit_setting_does_not_enable_a_disabled_stretch(tmp_path):
+    path = _write(tmp_path, (40, 32, 20))
+    before = open(path, "rb").read()
+    assert not ds.applyToFile(path, str(tmp_path), 0.0, True, -40.0, moon_brightness=0.5, moonlit_target=0.25)
+    assert open(path, "rb").read() == before
+
+
+def test_scale_exposure_follows_the_tone_curve_and_keeps_clipping():
+    image = np.array([[[0, 32, 60], [120, 249, 255]]], dtype=np.uint8)
+    half = ds.scale_exposure(image, 0.5)
+    assert half[0, 0, 0] == 0 and half[0, 1, 2] == 255
+    assert half[0, 0, 1] < 32 and half[0, 0, 2] < 60
+    back = ds.to_encoded(ds.to_linear(60 / 255.0) * 0.5) * 255
+    assert abs(int(half[0, 0, 2]) - back) <= 1
+    assert np.array_equal(ds.scale_exposure(image, 1.0)[0, 0], image[0, 0])
+
+
+def test_exposure_ratio_inverts_scale_exposure():
+    r = ds.exposure_ratio(60, 30)
+    assert 0.3 < r < 0.5
+    sky = np.full((4, 4, 3), 60, dtype=np.uint8)
+    assert abs(int(ds.scale_exposure(sky, r)[0, 0, 0]) - 30) <= 1
+
+
+def test_longer_moonlit_exposure_does_not_change_the_display_brightness(tmp_path):
+    ref = int(round(ds.REFERENCE_BACKGROUND * 255))
+    long_bg = int(round(ds.reference_background(2.5) * 255))
+    assert long_bg > ref + 15
+    a = ds.stretch(_frame((ref, ref, ref)), 0.25, np.ones(3))
+    b = ds.stretch(_frame((long_bg, long_bg, long_bg)), 0.25, np.ones(3), reference=ds.reference_background(2.5))
+    assert abs(int(a[0, 0, 0]) - int(b[0, 0, 0])) <= 2

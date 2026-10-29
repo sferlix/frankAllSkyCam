@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frankAllSkyCam"
-version = "69"
+version = "70"
 description = "AllSky camera software for Raspberry Pi + Pi HQ Camera: automated capture, watermarking, timelapses, startrails, and day/night cloud & star detection."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
@@ -40,6 +40,8 @@ Issues = "https://github.com/sferlix/frankAllSkyCam/issues"
 
 [project.scripts]
 frankallskycam-generate-mask = "frankAllSkyCam.generate_mask:main"
+frankallskycam-calibrate-starmap = "frankAllSkyCam.calibrate_starmap:main"
+frankallskycam-focus = "frankAllSkyCam.focus:main"
 
 [tool.setuptools]
 packages = ["frankAllSkyCam"]

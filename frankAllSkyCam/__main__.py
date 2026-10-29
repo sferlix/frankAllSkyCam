@@ -13,7 +13,7 @@ import time
 from zoneinfo import ZoneInfo
 from importlib import resources  # Python 3.7+
 from configparser import ConfigParser
-from frankAllSkyCam import fileManager, drawtext, getextdata, logos, calculateEphem, sqmreader, exposurecalc, autoexposure, starscalc, hotpixels, darksubtract, skystatus, nightcalib, displaystretch, sqmcache, rawframes
+from frankAllSkyCam import fileManager, drawtext, getextdata, logos, calculateEphem, sqmreader, exposurecalc, autoexposure, starscalc, hotpixels, darksubtract, skystatus, nightcalib, displaystretch, sqmcache, rawframes, capturehealth
 
 config = ConfigParser()
 configFileName = fileManager.getConfigFileName()
@@ -97,6 +97,9 @@ ae_target_mean = config.getfloat('auto_exposure', 'target_mean', fallback=30.0)
 # target mean used in true night (sun below twilight_isp_backstop_deg); without the key
 # it equals ae_target_mean, i.e. no boost.
 ae_target_mean_dark_sky = config.getfloat('auto_exposure', 'target_mean_dark_sky', fallback=ae_target_mean)
+# target mean under a bright Moon (autoexposure.moonlit_target_mean); without the key the
+# moonlit sky uses the night target
+ae_target_mean_moonlit = config.getfloat('auto_exposure', 'target_mean_moonlit', fallback=None)
 ae_roi_percent = config.getfloat('auto_exposure', 'roi_percent', fallback=70.0)
 ae_min_exposure_secs = config.getfloat('auto_exposure', 'min_exposure_secs', fallback=1.0)
 ae_seed_exposure_secs = config.getfloat('auto_exposure', 'seed_exposure_secs', fallback=5.0)
@@ -116,6 +119,8 @@ sqm_interval_minutes = config.getint('sqm', 'sqm_interval_minutes', fallback=1)
 
 # display stretch of night and twilight-band frames (displaystretch.py); 0 disables
 night_stretch = config.getfloat('night_display', 'night_stretch', fallback=0.15)
+# without the key a moonlit sky is stretched like a dark one
+night_stretch_moonlit = config.getfloat('night_display', 'night_stretch_moonlit', fallback=night_stretch)
 night_neutral_sky = config.getboolean('night_display', 'night_neutral_sky', fallback=True)
 
 isFTP = str(config['ftp']['isFTP'])=='True'
@@ -140,6 +145,9 @@ x = datetime.datetime.now(tz)
 CAMERA_LOCK_PATH = logFolder + "/camera.lock"
 CAMERA_LOCK_RETRY_SECS = 5
 CAMERA_LOCK_MAX_WAIT_SECS = 90  # past this, assume the other run is stuck, not just slow
+
+# starscalc min_contrasto: a star peak must stand 0.3x this many gray levels above the smoothed sky
+STAR_MIN_CONTRAST = 20
 
 # ISP metadata sidecar for twilight-handoff frames; overwritten on every run
 ISP_METADATA_PATH = logFolder + "/isp_metadata.json"
@@ -251,11 +259,24 @@ def _run():
     # ae_target_mean. At the dawn crossing the stored exposure state carries one step from
     # the boosted target back to the plain one (a bounded downward correction).
     target_mean = ae_target_mean
+    # a moonlit frame exposed above the night target is analysed at the night target's brightness
+    analysis_brightness_scale = 1.0
     if exposure_mode == "auto_exposure" and sun_alt <= -ae_twilight_isp_backstop_deg:
        target_mean = autoexposure.moon_adjusted_target_mean(
           ae_target_mean, ae_target_mean_dark_sky, data.get("moonAlt"), data.get("moonIllumination"))
+       moonlit_target = autoexposure.moonlit_target_mean(
+          target_mean, ae_target_mean_moonlit,
+          starscalc.moon_sky_brightness(data.get("moonAlt"), data.get("moonIllumination")))
+       if moonlit_target > target_mean:
+          analysis_brightness_scale = autoexposure.analysis_brightness_scale(moonlit_target, target_mean)
+          night_target_mean, target_mean = target_mean, moonlit_target
 
     exposure = calculateExposure(sqm, twilight_isp_mode, sun_alt, exposure_min_secs, target_mean)
+    if analysis_brightness_scale < 1.0 and exposure >= esp_secs:
+       # held at esp_secs the frame misses the moonlit target and the scale would be wrong
+       analysis_brightness_scale = 1.0
+       target_mean = night_target_mean
+       exposure = calculateExposure(sqm, twilight_isp_mode, sun_alt, exposure_min_secs, target_mean)
 
     data["sqm"] = sqm
     data["exposure"] = exposure
@@ -308,10 +329,22 @@ def _run():
        else:
           command += additional_day_params
 
+    # a camera that stops delivering frames would leave libcamera-still waiting until a
+    # later run kills it; the timeout stops it first
+    capture_timeout = capturehealth.capture_timeout_secs(exposure / 1000000.0 if exposure > 0 else None)
+    command = "timeout -k 5 " + str(capture_timeout) + " " + command
+
     try:
        #launch the command line
        print(command)
-       os.system(command)
+       capture_status = os.system(command)
+
+       if not capturehealth.image_written(jpg_file_name):
+          print("ERROR: capture failed - no image written (exit status " + str(capture_status >> 8)
+                + ", timeout " + str(capture_timeout) + "s); check the camera and its cable")
+          capturehealth.record_failure(logFolder)
+          return
+       capturehealth.clear_failure(logFolder)
 
        print("Image captured")
 
@@ -363,7 +396,7 @@ def _run():
           night_calibration = nightcalib.load(appPath, calib_fp)
        sky_features = {}
        print("calculating stars on: " + jpg_file_name)
-       sst, scl  = starscalc.analyze_sky_robust(jpg_file_name, 0.65, 0.4, 30, exposure_secs=cloud_exposure_secs,
+       sst, scl  = starscalc.analyze_sky_robust(jpg_file_name, 0.65, 0.4, STAR_MIN_CONTRAST, exposure_secs=cloud_exposure_secs,
                                                  twilight_isp_mode=cloud_is_isp_driven,
                                                  twilight_fixed_shutter_band=twilight_fixed_shutter_band,
                                                  # lets the night star-deficit floor know the sky is dark and moonless
@@ -373,7 +406,8 @@ def _run():
                                                  moon_brightness=starscalc.moon_sky_brightness(
                                                     data.get("moonAlt"), data.get("moonIllumination")),
                                                  night_calibration=night_calibration,
-                                                 features=sky_features)
+                                                 features=sky_features,
+                                                 brightness_scale=analysis_brightness_scale)
        sky_features.update(cloud_pct=scl, reported_stars=sst)
        if nightcalib.record(appPath, sky_features, calib_fp):
           nightcalib.maybe_calibrate(appPath, calib_fp)
@@ -397,7 +431,9 @@ def _run():
           # display stretch of the saved frame (any exposure mode), after every measurement
           displaystretch.applyToFile(jpg_file_name, appPath, night_stretch, night_neutral_sky, sun_alt,
                                      moon_brightness=starscalc.moon_sky_brightness(
-                                        data.get("moonAlt"), data.get("moonIllumination")))
+                                        data.get("moonAlt"), data.get("moonIllumination")),
+                                     moonlit_target=night_stretch_moonlit,
+                                     exposure_scale=1.0 / analysis_brightness_scale)
 
 
        photo = drawtext.printWatermark(data, jpg_file_name, font_size, font_color, sqm_le, rotation, text_positions, extra_text)

@@ -24,7 +24,7 @@ import math
 import cv2
 from configparser import ConfigParser
 
-from frankAllSkyCam import starscalc, fileManager
+from frankAllSkyCam import starscalc, fileManager, displaystretch
 
 STATE_FILENAME = "autoexposure_state.json"
 
@@ -35,6 +35,9 @@ SATURATION_CLIP_PIXEL_THRESHOLD = 250
 # limited (a clipped previous frame needs a hard cut). The cap stops a near-black
 # frame, whose mean is mostly sensor noise, from being extrapolated 20x or more.
 MAX_EXPOSURE_STEP_FACTOR = 5.0
+
+# moon_sky_brightness at which moonlit_target_mean reaches the moonlit target
+MOONLIT_TARGET_FULL_BRIGHTNESS = 0.1
 
 # the [sqm] sqmFolder key of config.txt (default "sqm")
 _config = ConfigParser()
@@ -153,6 +156,29 @@ def moon_adjusted_target_mean(base_target_mean, dark_sky_target_mean, moon_alt_d
         return dark_sky_target_mean
     moon_factor = max(0.0, math.sin(math.radians(moon_alt_deg))) * max(0.0, min(1.0, moon_illumination))
     return dark_sky_target_mean + (base_target_mean - dark_sky_target_mean) * moon_factor
+
+
+def moonlit_target_mean(night_target_mean, moonlit_target_mean, moon_brightness):
+    '''
+    Target mean under the Moon: night_target_mean (moon_adjusted_target_mean) rising toward
+    moonlit_target_mean as the Moon brightens (starscalc.moon_sky_brightness), reached at
+    MOONLIT_TARGET_FULL_BRIGHTNESS. Moonlight gives the sky signal to spare, so a brighter
+    frame shows its clouds and stars better. None for moonlit_target_mean keeps night_target_mean.
+    '''
+    if moonlit_target_mean is None or not moon_brightness or moon_brightness <= 0:
+        return night_target_mean
+    w = min(1.0, moon_brightness / MOONLIT_TARGET_FULL_BRIGHTNESS)
+    return night_target_mean + w * (moonlit_target_mean - night_target_mean)
+
+
+def analysis_brightness_scale(target_mean, reference_target_mean):
+    '''
+    Linear factor (<= 1) that brings a frame exposed for target_mean back to
+    reference_target_mean (starscalc brightness_scale); 1.0 when they are equal.
+    '''
+    if target_mean <= reference_target_mean:
+        return 1.0
+    return displaystretch.exposure_ratio(target_mean, reference_target_mean)
 
 
 def should_use_isp(appPath, target_mean, min_exposure_secs,

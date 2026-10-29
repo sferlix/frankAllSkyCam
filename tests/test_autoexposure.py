@@ -272,3 +272,20 @@ def test_record_isp_exposure_returns_none_when_exposuretime_key_absent(appPath, 
     result = autoexposure.record_isp_exposure(meta_path, jpg_path, appPath, roi_percent=100)
 
     assert result is None
+
+
+def test_moonlit_target_rises_with_the_moon():
+    from frankAllSkyCam import autoexposure as ae
+    assert ae.moonlit_target_mean(30.0, None, 0.5) == 30.0
+    assert ae.moonlit_target_mean(30.0, 50.0, None) == 30.0
+    assert ae.moonlit_target_mean(35.0, 50.0, 0.0) == 35.0
+    assert abs(ae.moonlit_target_mean(30.0, 50.0, ae.MOONLIT_TARGET_FULL_BRIGHTNESS / 2) - 40.0) < 1e-9
+    assert ae.moonlit_target_mean(30.0, 50.0, 0.4) == 50.0
+
+
+def test_analysis_brightness_scale():
+    from frankAllSkyCam import autoexposure as ae
+    assert ae.analysis_brightness_scale(30.0, 30.0) == 1.0
+    assert ae.analysis_brightness_scale(25.0, 30.0) == 1.0
+    s = ae.analysis_brightness_scale(50.0, 30.0)
+    assert 0.4 < s < 0.7

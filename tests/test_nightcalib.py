@@ -171,3 +171,28 @@ def test_calibration_moves_to_the_new_fingerprint(tmp_path):
 
 def test_adopt_without_calibration_does_nothing(tmp_path):
     assert not nc.adopt_legacy_fingerprint(str(tmp_path), "new", "old")
+
+
+def _with_starry(rows, rng, clear_starry=0.9):
+    # clear frames show stars in most sky squares, cloudy ones in few
+    for r in rows:
+        r["starry"] = clear_starry + rng.gauss(0, 0.02) if r["stars"] >= 40 else rng.uniform(0.0, 0.2)
+    return rows
+
+
+def test_fit_learns_the_clear_starry_share_when_samples_carry_it():
+    params, _ = nc.fit(_with_starry(_month(random.Random(1)), random.Random(5)))
+    assert params["clear_starry_fraction"] == pytest.approx(0.9, abs=0.03)
+    assert "clear_starry_fraction" not in nc.fit(_month(random.Random(1)))[0]
+
+
+def test_refit_without_starry_samples_keeps_the_previous_share(tmp_path, monkeypatch):
+    app = str(tmp_path)
+    (tmp_path / "log").mkdir()
+    now = datetime.datetime(2026, 11, 3, tzinfo=datetime.timezone.utc)
+    with open(tmp_path / nc.CALIBRATION_FILE, "w") as f:
+        json.dump({"fingerprint": "fp1", "created": "2026-10-01T00:00:00+00:00",
+                   "params": {"clear_rate": 0.6, "clear_starry_fraction": 0.94}}, f)
+    monkeypatch.setattr(nc, "read_samples", lambda *a: _month(random.Random(1)))
+    params = nc.maybe_calibrate(app, "fp1", now=now)
+    assert params["clear_starry_fraction"] == 0.94 and params["clear_rate"] != 0.6

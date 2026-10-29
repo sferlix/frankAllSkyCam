@@ -8,7 +8,10 @@ after the cloud/star analysis and the exposure feedback, so no measurement sees 
    to a slightly cool grey for a dark sky or to a moonlit blue under the Moon; balancing
    the encoded values instead would push brighter features (Milky Way, stars) to pink;
  - one fixed midtone curve on brightness only, the same factor for all three channels, so
-   a background at REFERENCE_BACKGROUND lands on the configured brightness and hues hold;
+   a background at REFERENCE_BACKGROUND (or where a longer moonlit exposure puts it, see
+   exposure_scale) lands on the configured brightness and hues hold;
+   under the Moon the brightness rises toward a separate moonlit setting (moonlit_target),
+   since the moonlit sky carries enough signal to show its clouds brighter;
  - colour noise smoothed and saturation lowered slightly, and colour faded on features much
    brighter than the sky (stars), whose colour at this scale is mostly debayer artefact;
  - the brightness grain the stretch lifts with the sky smoothed by non-local means, except
@@ -47,6 +50,7 @@ TONE_CURVE = [0, 0, 1024, 5040, 2048, 9338, 3072, 12356, 4096, 15312, 5120, 1805
 _LINEAR = np.array(TONE_CURVE[0::2], dtype=np.float64) / 65535.0
 _ENCODED = np.array(TONE_CURVE[1::2], dtype=np.float64) / 65535.0
 _TO_LINEAR_LUT = np.interp(np.arange(256) / 255.0, _ENCODED, _LINEAR).astype(np.float32)
+CLIPPED_LEVEL = 250              # encoded level at and above which a pixel counts as clipped
 
 STATE_FILE = "log/display_stretch_state.json"
 COLOUR_AVERAGE_WEIGHT = 0.15     # weight of the newest frame in the running sky colour
@@ -63,6 +67,9 @@ GAIN_LIMITS = (0.4, 3.0)
 SKY_TARGET_BGR = np.array([1.08, 1.0, 0.92])
 MOON_TARGET_BGR = np.array([1.42, 1.0, 0.56])
 MOON_FULL_BRIGHTNESS = 0.025
+# the background brightness moves from the night setting to the moonlit one as the Moon
+# brightens (starscalc.moon_sky_brightness), reaching it at this value
+MOONLIT_STRETCH_FULL_BRIGHTNESS = 0.1
 
 CHROMA_SIGMA_PX = 1.5            # colour (not brightness) smoothing
 SATURATION = 0.85
@@ -82,9 +89,16 @@ def mtf(x, m):
     return ((m - 1.0) * x) / ((2.0 * m - 1.0) * x - m)
 
 
-def midtone_for(target):
-    # the midtone that maps REFERENCE_BACKGROUND (after the black point) to target
-    ref = (REFERENCE_BACKGROUND - BLACK_POINT) / (1.0 - BLACK_POINT)
+def reference_background(exposure_scale=1.0):
+    # REFERENCE_BACKGROUND as an exposure exposure_scale times longer renders it (encoded, 0..1)
+    if exposure_scale == 1.0:
+        return REFERENCE_BACKGROUND
+    return float(to_encoded(to_linear(REFERENCE_BACKGROUND) * exposure_scale))
+
+
+def midtone_for(target, reference=REFERENCE_BACKGROUND):
+    # the midtone that maps reference (after the black point) to target
+    ref = (reference - BLACK_POINT) / (1.0 - BLACK_POINT)
     return mtf(ref, target)
 
 
@@ -95,6 +109,21 @@ def to_linear(encoded):
 
 def to_encoded(linear):
     return np.interp(np.clip(linear, 0.0, 1.0), _LINEAR, _ENCODED).astype(np.float32)
+
+
+def exposure_ratio(encoded_from, encoded_to):
+    # linear-light ratio between two encoded brightness levels (0-255): how much longer an
+    # exposure must be to move a sky from encoded_from to encoded_to
+    lin = to_linear(np.array([encoded_from, encoded_to], dtype=np.float64) / 255.0)
+    return float(lin[1] / max(lin[0], 1e-6))
+
+
+def scale_exposure(image, factor):
+    # the frame (uint8 BGR) as a factor times the exposure would have rendered it, through the
+    # tone curve; pixels clipped in the original stay clipped
+    lut = np.clip(to_encoded(_TO_LINEAR_LUT * np.float32(factor)) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    lut[CLIPPED_LEVEL:] = 255
+    return cv2.LUT(image, lut)
 
 
 def _sky_pixels(image):
@@ -123,6 +152,15 @@ def sky_target(moon_brightness):
     if moon_brightness and moon_brightness > 0:
         w = min(1.0, moon_brightness / MOON_FULL_BRIGHTNESS)
     return SKY_TARGET_BGR + w * (MOON_TARGET_BGR - SKY_TARGET_BGR)
+
+
+def stretch_target(target, moonlit_target, moon_brightness):
+    # background brightness for this frame: target with no Moon, moonlit_target at
+    # MOONLIT_STRETCH_FULL_BRIGHTNESS and above
+    if moonlit_target is None or not moon_brightness or moon_brightness <= 0:
+        return target
+    w = min(1.0, moon_brightness / MOONLIT_STRETCH_FULL_BRIGHTNESS)
+    return target + w * (moonlit_target - target)
 
 
 def neutral_gains(bg, target=SKY_TARGET_BGR):
@@ -183,12 +221,12 @@ def _denoise_keeping_stars(luma, sky):
     return np.clip(smooth + keep * (y - smooth) + 0.5, 0, 255).astype(np.uint8)
 
 
-def stretch(image, target, gains, fade=1.0):
+def stretch(image, target, gains, fade=1.0, reference=REFERENCE_BACKGROUND):
     # the displayed frame (uint8 BGR) for image (uint8 BGR); gains apply in linear light
     linear = _TO_LINEAR_LUT[image] * np.asarray(gains, dtype=np.float32)
     encoded = to_encoded(linear)
     luma = encoded @ LUMA_BGR.astype(np.float32)
-    lifted = mtf(np.clip((luma - BLACK_POINT) / (1.0 - BLACK_POINT), 0.0, 1.0), np.float32(midtone_for(target)))
+    lifted = mtf(np.clip((luma - BLACK_POINT) / (1.0 - BLACK_POINT), 0.0, 1.0), np.float32(midtone_for(target, reference)))
     scale = np.where(luma > 1e-4, lifted / np.maximum(luma, 1e-4), 0.0)[..., None]
     out = encoded * scale
     peak = np.maximum(out.max(axis=2, keepdims=True), 1.0)  # a channel over 1 scales all three
@@ -219,9 +257,12 @@ def _running_background(app_path, bg, now, weight=COLOUR_AVERAGE_WEIGHT):
     return bg
 
 
-def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None, now=None, moon_brightness=None):
+def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None, now=None, moon_brightness=None,
+                moonlit_target=None, exposure_scale=1.0):
     # stretches the saved frame in place; never raises, leaves the file untouched on failure.
-    # Returns True when the file was rewritten.
+    # target 0 disables it, also under the Moon. exposure_scale: how many times longer than the
+    # night target's exposure the frame was exposed (autoexposure moonlit target), so the
+    # display brightness does not depend on it. Returns True when the file was rewritten.
     try:
         fade = sun_fade(sun_alt)
         if target <= 0 or fade <= 0:
@@ -243,7 +284,8 @@ def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None,
                 fade *= neutral_strength(bg)
                 if fade <= 0:
                     return False
-        out = stretch(image, target, gains, fade)
+        out = stretch(image, stretch_target(target, moonlit_target, moon_brightness), gains, fade,
+                      reference_background(exposure_scale))
         root, ext = os.path.splitext(jpg_file_name)
         tmp = root + ".stretch" + ext
         try:

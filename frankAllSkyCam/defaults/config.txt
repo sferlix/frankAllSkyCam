@@ -66,6 +66,9 @@ night_sharpness = 0
 # brightness (0-1) a typical night sky background is lifted to on the saved image;
 # applied after all measurements, in both exposure modes. 0 keeps frames as captured.
 night_stretch = 0.15
+# the same brightness for a moonlit sky, reached once the Moon is well up; the moonlit
+# sky has signal to spare, so its clouds show better brighter
+night_stretch_moonlit = 0.25
 # grey-balance the night sky colour on the saved image
 night_neutral_sky = True
 
@@ -224,6 +227,12 @@ target_mean = 30
 # hand-calibrated curve) while only pushing ~28% of captures to the ceiling -
 # raise further only if esp_secs is also raised to give it room.
 target_mean_dark_sky = 35
+# optional, experimental: target under a bright Moon (reached once the Moon is well up).
+# Cloud detection maps the frame back to the night target's brightness, but a longer
+# moonlit exposure still shifts the sky colour cloud detection uses, enlarges the Moon
+# glare mask and shows no extra real stars. Leave unset (recommended) and brighten
+# moonlit frames with night_stretch_moonlit in [night_display] instead.
+# Example: target_mean_moonlit = 50
 # circular ROI used to measure brightness, centered in frame - excludes fixed
 # dark obstructions (roofline, trees) near the edges from skewing the mean.
 # 100 = full image width, 70 = circle whose diameter is 70% of image width.

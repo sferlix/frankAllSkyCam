@@ -48,19 +48,33 @@ def test_record_migrates_the_legacy_layout_and_logs_cloud_and_stars(tmp_path):
     app = str(tmp_path)
     (tmp_path / "log").mkdir()
     path = tmp_path / nc.SAMPLES_FILE
-    legacy = ",".join(nc.FIELDS[:nc.LEGACY_FIELD_COUNT])
+    legacy = ",".join(nc.FIELDS[:nc.LEGACY_FIELD_COUNTS[0]])
     old_row = "2026-10-01T22:00:00+00:00,2026-10-01,fp1,-30.0,0.1,10.0,2.1,0.4,4.0,20,0"
     path.write_text(legacy + "\n" + old_row + "\n" + "\0" * 30 + "\n")
     assert nc.record(app, dict(FEATURES, cloud_pct=12.34, reported_stars=88), "fp1")
     lines = path.read_text().splitlines()
     assert lines[0].split(",") == nc.FIELDS
-    assert lines[1].split(",") == old_row.split(",") + ["", ""]
-    assert lines[2].split(",")[-2:] == ["12.3", "88"]
+    assert lines[1].split(",") == old_row.split(",") + ["", "", ""]
+    assert lines[2].split(",")[-3:] == ["12.3", "88", ""]
     assert len(lines) == 3
     # rows without the new values still record, with empty fields
+    assert nc.record(app, dict(FEATURES, starry=0.81234), "fp1")
+    assert path.read_text().splitlines()[3].split(",")[-3:] == ["", "", "0.8123"]
+    rows = nc.read_samples(app, "fp1", datetime.datetime(2026, 9, 1, tzinfo=datetime.timezone.utc))
+    assert len(rows) == 3 and rows[0]["starry"] is None and rows[2]["starry"] == 0.8123
+
+
+def test_record_migrates_the_v69_layout(tmp_path):
+    app = str(tmp_path)
+    (tmp_path / "log").mkdir()
+    path = tmp_path / nc.SAMPLES_FILE
+    v69 = ",".join(nc.FIELDS[:nc.LEGACY_FIELD_COUNTS[1]])
+    row = "2026-10-01T22:00:00+00:00,2026-10-01,fp1,-30.0,0.1,10.0,2.1,0.4,4.0,20,0,5.0,20"
+    path.write_text(v69 + "\n" + row + "\n")
     assert nc.record(app, FEATURES, "fp1")
-    assert path.read_text().splitlines()[3].split(",")[-2:] == ["", ""]
-    assert len(nc.read_samples(app, "fp1", datetime.datetime(2026, 9, 1, tzinfo=datetime.timezone.utc))) == 3
+    lines = path.read_text().splitlines()
+    assert lines[0].split(",") == nc.FIELDS
+    assert lines[1].split(",") == row.split(",") + [""]
 
 
 def test_skyprojection_samples_with_nul_bytes(tmp_path):

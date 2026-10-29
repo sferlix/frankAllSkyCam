@@ -298,11 +298,28 @@ Straight out of the camera, a night frame is dark (the sky background sits aroun
 
 ```
 [night_display]
-night_stretch = 0.15        # brightness a typical night sky background is lifted to; 0 keeps frames as captured
-night_neutral_sky = True    # balance the night sky colour (cool grey, or blue under the Moon)
+night_stretch = 0.15          # brightness a typical night sky background is lifted to; 0 keeps frames as captured
+night_stretch_moonlit = 0.25  # the same under a bright Moon, so moonlit clouds are easier to recognise
+night_neutral_sky = True      # balance the night sky colour (cool grey, or blue under the Moon)
 ```
 
-If the section is missing, these defaults apply. The same curve is used for every frame, so timelapses don't flicker. During twilight the effect fades out, and it leaves a frame untouched when its sky colour can't be balanced (deep blue twilight, where the red channel is already gone in the captured image).
+If the section is missing, these defaults apply, except `night_stretch_moonlit`: when it is not set, moonlit frames use `night_stretch` (new installs get 0.25; on an existing install add the line yourself). The moonlit value is reached gradually as the Moon rises and brightens the sky; values above about 0.3 can bring out reflections inside the dome. The same curve is used for every frame, so timelapses don't flicker. During twilight the effect fades out, and it leaves a frame untouched when its sky colour can't be balanced (deep blue twilight, where the red channel is already gone in the captured image).
+
+## 10. (Optional) Focus the lens with a live view
+
+```
+frankallskycam-focus
+```
+
+Starts a small web page with a live stream from the camera, a 1:1 zoom of a spot you choose and a focus number updated on every frame: at night the median width (FWHM, in pixels) of the stars around the zoom spot - turn the focus ring until it is as small as possible; by day the edge sharpness of the zoom - make it as large as possible. The page listens on the Pi itself only, so open it through an SSH tunnel - the tool prints the exact `ssh -L ...` command and address to use when it starts. While it runs, regular captures and the watchdog are paused; they are restored when you press Stop, press Ctrl-C, close the SSH session or after `--minutes`, and a fail-safe restores them even if the tool is killed (`frankallskycam-focus --resume` does it by hand). Options: `--mode auto|day|night`, `--minutes N`, `--port P`, `--exposure SECS`, `--gain G`, `--stills`.
+
+## 11. (Optional) Calibrate the star map on your website
+
+```
+frankallskycam-calibrate-starmap
+```
+
+Fits the camera's orientation, tilt and lens geometry from the stars in recent dark frames (frankAllSkyCam keeps one unprocessed night frame every 30 minutes in `~/frankAllSkyCam/log/raw_frames/`, so it needs at least one clear night first), using the latitude, longitude and elevation in `config.txt`. It writes the star-map settings to `~/frankAllSkyCam/log/starmap.json` and uploads them as `starmap.json` to your FTP upload folder, next to the image, where a VirtualSky star-map overlay on your web page can read them. `--dry-run` writes `starmap.json` locally without uploading it. Run it again whenever the camera is moved or rotated.
 
 ---
 

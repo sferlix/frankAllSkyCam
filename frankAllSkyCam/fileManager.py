@@ -22,9 +22,10 @@ def getCameraBinary():
 # would block a capture forever. The timeout covers the connect and every later read.
 FTP_TIMEOUT_SECS = 30
 
+# returns True when the file was uploaded
 def saveToFTP(isFTP,nomefile,FTP_server,FTP_login,FTP_pass,FTP_fileName):
    if not isFTP:
-      return
+      return False
 
    try:
       print("Transferring " + nomefile + " to FTP: " + FTP_server + FTP_fileName + " ....")
@@ -33,9 +34,10 @@ def saveToFTP(isFTP,nomefile,FTP_server,FTP_login,FTP_pass,FTP_fileName):
       session.storbinary("STOR " + FTP_fileName, file)
       file.close()
       session.quit()
-      pass
+      return True
    except:
       print("FTP ERROR")
+      return False
 
 
 def saveSecondImageToFTP(isFTP, nomefile, FTP_server, FTP_login, FTP_pass, folder, filename):

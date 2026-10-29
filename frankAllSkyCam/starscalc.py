@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 import math
 
-from frankAllSkyCam import fileManager, staticmask
+from frankAllSkyCam import fileManager, staticmask, displaystretch
 
 try:
     from PIL import Image, ExifTags
@@ -154,9 +154,24 @@ HAZE_SPREAD_REFERENCE_MEAN = 30.0  # ROI mean gray the two spreads are calibrate
 HAZE_INNER_ROI_RATIO = 0.35      # haze is measured over this zenith-only fraction of the ROI
 HAZE_MAX_MOON_FACTOR = 0.2       # haze is skipped at or above this moon_factor: the glow of a
                                   # Moon outside the frame reads as patchiness
+HAZE_MAX_MOON_BRIGHTNESS = 0.02  # ... and at or above this moon_sky_brightness: a low Moon still
+                                  # lights the sky unevenly
+
+# share of the sky that shows stars (moon model only): the sky is cut into STARRY_BLOCK_PX
+# squares and a square with at least one star peak counts as starry. Where the Moon leaves
+# enough stars to see (expected star fraction between STARRY_EXPECTED_LOW and _HIGH), the cloud
+# cover moves up to STARRY_WEIGHT of the way toward the share of squares without stars, relative
+# to the calibrated starry share of a clear sky (clear_starry_fraction); it corrects partly
+# clouded skies whose glow alone reads as overcast. Off until that share is calibrated.
+STARRY_BLOCK_PX = 64
+STARRY_MIN_SKY_SHARE = 0.7       # squares with less sky than this are not judged
+STARRY_PEAK_GRAY = 7.4           # a star peak stands this far above the smoothed sky
+STARRY_WEIGHT = 0.5
+STARRY_EXPECTED_LOW = 0.3
+STARRY_EXPECTED_HIGH = 0.7
 
 
-def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_contrasto=25, exposure_secs=None, twilight_isp_mode=False, twilight_fixed_shutter_band=False, skip_star_detection=False, sun_alt_deg=None, moon_factor=None, moon_brightness=None, night_calibration=None, features=None):
+def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_contrasto=25, exposure_secs=None, twilight_isp_mode=False, twilight_fixed_shutter_band=False, skip_star_detection=False, sun_alt_deg=None, moon_factor=None, moon_brightness=None, night_calibration=None, features=None, brightness_scale=None):
     """
     Conta le stelle e stima la copertura nuvolosa di un frame (giorno o notte).
 
@@ -190,6 +205,11 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
       applica il declustering.
     - features: dict opzionale; nel ramo notturno normale con Sole ed esposizione noti
       viene riempito con i valori per frame che nightcalib.record() registra.
+    - brightness_scale: frame esposto piu' a lungo del riferimento (moonlit target di
+      autoexposure): fattore lineare (< 1) che riporta il frame alla luminosita' di
+      riferimento. Nuvole, maschere e features usano il frame riscalato (via curva tonale)
+      con esposizione equivalente exposure_secs * brightness_scale, cosi' la calibrazione
+      notturna resta valida; le stelle si contano sul frame originale.
 
     OUTPUT:
     - star_count: numero di stelle (None se skip_star_detection nel ramo notturno;
@@ -201,7 +221,18 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
     if img is None:
         return 0, 100.0
 
+    star_gray = None
+    if brightness_scale is not None and 0 < brightness_scale < 1:
+        # stars keep the longer exposure's signal; everything else sees the reference brightness
+        star_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        img = displaystretch.scale_exposure(img, brightness_scale)
+        if not exposure_secs or exposure_secs <= 0:
+            exposure_secs = _read_exposure_seconds(image_path)
+        if exposure_secs:
+            exposure_secs = exposure_secs * brightness_scale
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if star_gray is None:
+        star_gray = gray
     roi = roi_mask(gray, diametro_rapporto)
 
     if gray[roi == 255].mean() > DAYTIME_MEAN_THRESHOLD:
@@ -227,7 +258,7 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
     if skip_star_detection:
         star_count = None
     else:
-        declustered_count, all_count = _star_counts(gray, sky_eroded, min_contrasto, sensibilita)
+        declustered_count, all_count = _star_counts(star_gray, sky_eroded, min_contrasto, sensibilita, gate_gray=gray)
         dense_stars_are_real = calibrated and moon_brightness < STAR_DECLUSTER_MIN_MOON_BRIGHTNESS
         star_count = all_count if dense_stars_are_real else declustered_count
     if twilight_fixed_shutter_band:
@@ -238,8 +269,10 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
         if not exposure_secs or exposure_secs <= 0:
             exposure_secs = _read_exposure_seconds(image_path)  # opportunistic EXIF fallback
         exposure_known = exposure_secs is not None and exposure_secs > 0
+        # recorded for the calibration even before the starry share is calibrated
+        starry = _starry_fraction(gray, sky_eroded) if exposure_known and dark_sky else None
         if features is not None and exposure_known and sun_alt_deg is not None:
-            features.update(sun_alt=sun_alt_deg, moon_brightness=moon_brightness, exposure=exposure_secs,
+            features.update(starry=starry, sun_alt=sun_alt_deg, moon_brightness=moon_brightness, exposure=exposure_secs,
                             rate=float(gray[sky == 255].mean()) / exposure_secs,
                             nbr=_sky_nbr(img, sky, sky_eroded), tex=_texture_std(gray, sky, sky_eroded),
                             stars=declustered_count, moon_in_frame=bool(source_found))
@@ -250,12 +283,14 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
         else:
             cloud_cover = _estimate_cloud_cover(image_path, gray, sky, sky_eroded, exposure_secs, moon_factor)
             floor = _star_deficit_floor(star_count, source_found, sun_alt_deg, moon_factor)
-        if not source_found and (moon_factor is None or moon_factor < HAZE_MAX_MOON_FACTOR):
+        if not source_found and (moon_factor is None or moon_factor < HAZE_MAX_MOON_FACTOR) and                 (moon_brightness is None or moon_brightness < HAZE_MAX_MOON_BRIGHTNESS):
             # skipped with the Moon (or another dominant bright source) in frame or well up:
             # its glow dominates the broad-glow spread this signal measures
             haze_cover = _estimate_cloud_cover_haze(gray, sky_eroded)
             cloud_cover = round(max(cloud_cover, 100.0 * haze_cover), 1)
         cloud_cover = round(max(cloud_cover, floor), 1)
+        if calibrated and exposure_known:
+            cloud_cover = _starry_correction(cloud_cover, starry, moon_brightness, night_calibration)
 
     print("end of starscalc. Stars =" + ("skipped" if star_count is None else str(star_count)) +
           ", clouds = " + str(cloud_cover) + "%" + (" (moon in frame)" if source_found else ""))
@@ -337,6 +372,43 @@ def _star_deficit_floor_moon_model(star_count, moon_brightness, cal):
         return 0.0
     full, none = STAR_FLOOR_FULL_FRAC * expected, STAR_FLOOR_NONE_FRAC * expected
     return 100.0 * _clip01((none - star_count) / (none - full))
+
+
+def _starry_fraction(gray, sky):
+    # share of the judged STARRY_BLOCK_PX squares of sky holding at least one star peak; None
+    # when no square has enough sky
+    small = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_SMALL_SIGMA).astype(np.float32)
+    large = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_LARGE_SIGMA).astype(np.float32)
+    residual = small - large
+    is_sky = sky == 255
+    peaks = (residual == cv2.dilate(residual, np.ones((5, 5), np.uint8))) & (residual > STARRY_PEAK_GRAY) & is_sky
+    b = STARRY_BLOCK_PX
+    h, w = gray.shape
+    rows, cols = -(-h // b), -(-w // b)
+
+    def per_block(mask):
+        padded = np.zeros((rows * b, cols * b), np.float32)
+        padded[:h, :w] = mask
+        return padded.reshape(rows, b, cols, b).sum(axis=(1, 3))
+    share = per_block(is_sky) / float(b * b)
+    judged = share >= STARRY_MIN_SKY_SHARE
+    if not judged.any():
+        return None
+    return float((per_block(peaks)[judged] >= 1).mean())
+
+
+def _starry_correction(cloud_cover, starry, moon_brightness, cal):
+    # cloud_cover moved toward the share of sky without stars, as far as the Moon leaves stars
+    # to judge by (see STARRY_*)
+    clear_starry = cal.get('clear_starry_fraction')
+    if starry is None or not clear_starry:
+        return cloud_cover
+    expected = (cal['clear_rate'] / _clear_sky_rate(moon_brightness, cal)) ** 1.5
+    weight = STARRY_WEIGHT * _clip01((expected - STARRY_EXPECTED_LOW) / (STARRY_EXPECTED_HIGH - STARRY_EXPECTED_LOW))
+    if weight <= 0:
+        return cloud_cover
+    starless_cover = 100.0 * (1.0 - min(starry / clear_starry, 1.0))
+    return round((1.0 - weight) * cloud_cover + weight * starless_cover, 1)
 
 
 def _star_deficit_floor(star_count, source_found, sun_alt_deg, moon_factor):
@@ -520,8 +592,9 @@ def _find_stars(gray, sky_mask, min_contrasto, sensibilita):
     return _star_counts(gray, sky_mask, min_contrasto, sensibilita)[0]
 
 
-def _star_counts(gray, sky_mask, min_contrasto, sensibilita):
-    # (count with declustering, count without); both pass the cloud-texture gate
+def _star_counts(gray, sky_mask, min_contrasto, sensibilita, gate_gray=None):
+    # (count with declustering, count without); both pass the cloud-texture gate, which is
+    # judged on gate_gray (default gray): the frame at the brightness its thresholds assume
     small = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_SMALL_SIGMA)
     large = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_LARGE_SIGMA)
     residual = np.clip(small.astype(np.float64) - large.astype(np.float64), 0, None)
@@ -563,7 +636,7 @@ def _star_counts(gray, sky_mask, min_contrasto, sensibilita):
     survivors = _decluster(candidates, gray.shape)
 
     cloud_grid, cell_h, cell_w = _cloud_texture_grid(
-        gray, sky_mask, STAR_CLOUD_GATE_GRID_ROWS, STAR_CLOUD_GATE_GRID_COLS
+        gray if gate_gray is None else gate_gray, sky_mask, STAR_CLOUD_GATE_GRID_ROWS, STAR_CLOUD_GATE_GRID_COLS
     )
 
     def gated(points):

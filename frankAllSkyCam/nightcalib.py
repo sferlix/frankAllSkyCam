@@ -16,7 +16,10 @@ How the fit finds clear sky without labels:
    (K_QUANTILE) and refined as the median of the frames close to it;
  - clear colour: a line through the colour of those clear frames against the Moon's
    share of the clear-sky rate, lowered by COLOUR_MARGIN_MADS median absolute
-   deviations as a safety margin.
+   deviations as a safety margin;
+ - clear starry share: the median share of sky squares showing a star (starscalc
+   _starry_fraction) on those clear moonless frames, once enough of them carry it. A refit
+   without enough of them keeps the previous value.
 
 A calibration is refreshed every RECALIBRATE_DAYS from the last WINDOW_DAYS of samples;
 a fit is attempted at most once every ATTEMPT_HOURS. Samples recorded under other camera
@@ -33,8 +36,8 @@ import statistics
 SAMPLES_FILE = "log/night_calibration_samples.csv"
 CALIBRATION_FILE = "night_calibration.json"
 FIELDS = ["time_utc", "night", "fingerprint", "sun_alt", "moon_brightness", "exposure",
-          "rate", "nbr", "tex", "stars", "moon_in_frame", "cloud_pct", "reported_stars"]
-LEGACY_FIELD_COUNT = 11         # rows written before cloud_pct/reported_stars were added
+          "rate", "nbr", "tex", "stars", "moon_in_frame", "cloud_pct", "reported_stars", "starry"]
+LEGACY_FIELD_COUNTS = (11, 13)  # rows written before cloud_pct/reported_stars, and before starry
 
 WINDOW_DAYS = 60
 RECALIBRATE_DAYS = 30
@@ -48,12 +51,13 @@ MIN_NIGHTS = 3                  # for both the clear moonless frames and the moo
 MIN_MAX_MOON_BRIGHTNESS = 0.15  # the moonlit frames must include a reasonably bright Moon
 MIN_CLEAR_STARS = 30            # a clear moonless sky shows at least this many stars
 MIN_CLEAR_MOONLIT_FRAMES = 30
+MIN_CLEAR_STARRY_FRAMES = 50    # clear moonless frames carrying the starry share
 K_QUANTILE = 0.3
 COLOUR_MARGIN_MADS = 3.0
 
 BOUNDS = {"clear_rate": (0.01, 100.0), "moon_rate_coeff": (0.5, 1000.0),
           "nbr_clear_dark": (-0.5, 0.8), "nbr_clear_slope": (0.1, 1.5),  # clear sky turns bluer under moonlight
-          "clear_star_count": (MIN_CLEAR_STARS, 10000)}
+          "clear_star_count": (MIN_CLEAR_STARS, 10000), "clear_starry_fraction": (0.2, 1.0)}
 
 
 def fingerprint(additional_night_params, night_sharpness, width, height, roi_ratio):
@@ -112,7 +116,7 @@ def record(app_path, features, fp, now=None):
         if os.path.exists(path) and _header(path) != FIELDS:
             _write_rows(path, _read_rows(path))  # older layout or damaged header: rewrite once
         new_file = not os.path.exists(path)
-        cloud, reported = features.get("cloud_pct"), features.get("reported_stars")
+        cloud, reported, starry = features.get("cloud_pct"), features.get("reported_stars"), features.get("starry")
         with open(path, "a", newline="") as f:
             w = csv.writer(f)
             if new_file:
@@ -121,7 +125,8 @@ def record(app_path, features, fp, now=None):
                         round(features["sun_alt"], 2), round(features["moon_brightness"], 5),
                         round(features["exposure"], 4), round(features["rate"], 5), round(features["nbr"], 4),
                         round(features["tex"], 3), int(features["stars"]), int(features["moon_in_frame"]),
-                        "" if cloud is None else round(float(cloud), 1), "" if reported is None else int(reported)])
+                        "" if cloud is None else round(float(cloud), 1), "" if reported is None else int(reported),
+                        "" if starry is None else round(float(starry), 4)])
         return True
     except Exception as e:
         print("nightcalib.record failed: " + str(e))
@@ -152,7 +157,8 @@ def maybe_calibrate(app_path, fp, now=None):
                 state = json.load(f)
         if _too_soon(state.get("last_attempt"), now, datetime.timedelta(hours=ATTEMPT_HOURS)):
             return None
-        if state.get("fingerprint") == fp and state.get("params") and \
+        previous = state.get("params") if state.get("fingerprint") == fp else None
+        if previous and \
                 _too_soon(state.get("created"), now, datetime.timedelta(days=RECALIBRATE_DAYS)):
             return None
 
@@ -167,6 +173,8 @@ def maybe_calibrate(app_path, fp, now=None):
             _write_json(path, state)
             print("nightcalib: " + state["last_result"])
             return None
+        if "clear_starry_fraction" not in params and previous and "clear_starry_fraction" in previous:
+            params["clear_starry_fraction"] = previous["clear_starry_fraction"]
         state.update(fingerprint=fp, created=now.isoformat(timespec="seconds"), params=params, info=info,
                      last_result="calibrated")
         _write_json(path, state)
@@ -188,14 +196,15 @@ def read_samples(app_path, fp, since):
             if r["fingerprint"] != fp or datetime.datetime.fromisoformat(r["time_utc"]) < since:
                 continue
             rows.append(dict(night=r["night"], mb=float(r["moon_brightness"]), rate=float(r["rate"]),
-                             nbr=float(r["nbr"]), tex=float(r["tex"]), stars=float(r["stars"])))
+                             nbr=float(r["nbr"]), tex=float(r["tex"]), stars=float(r["stars"]),
+                             starry=float(r["starry"]) if r.get("starry") else None))
         except (KeyError, ValueError):
             continue
     return rows
 
 
 def fit(rows):
-    # (params, info) from sample rows (keys night, mb, rate, nbr, tex, stars);
+    # (params, info) from sample rows (keys night, mb, rate, nbr, tex, stars, optional starry);
     # raises ValueError when the samples are not enough or the result is not plausible
     moonless = [r for r in rows if r["mb"] < MOONLESS_MAX_BRIGHTNESS]
     lit = [r for r in rows if r["mb"] >= MOONLIT_MIN_BRIGHTNESS]
@@ -242,8 +251,11 @@ def fit(rows):
     params = dict(clear_rate=round(clear_rate, 4), moon_rate_coeff=round(k, 3),
                   nbr_clear_dark=round(intercept - COLOUR_MARGIN_MADS * mad, 4),
                   nbr_clear_slope=round(slope, 4), clear_star_count=round(clear_stars, 1))
+    starry = [r for r in clear if r.get("starry") is not None]
+    if len(starry) >= MIN_CLEAR_STARRY_FRAMES and len({r["night"] for r in starry}) >= MIN_NIGHTS:
+        params["clear_starry_fraction"] = round(statistics.median(r["starry"] for r in starry), 4)
     for name, (lo, hi) in BOUNDS.items():
-        if not lo <= params[name] <= hi:
+        if name in params and not lo <= params[name] <= hi:
             raise ValueError("%s=%s outside %s..%s" % (name, params[name], lo, hi))
     info = dict(samples=len(rows), moonless=len(moonless), clear_moonless=len(clear), moonlit=len(lit),
                 colour_points=len(points), nights=len({r["night"] for r in rows}))
@@ -273,8 +285,8 @@ def _read_rows(path):
         for row in reader:
             if row and row[0] == FIELDS[0]:
                 continue
-            if len(row) == LEGACY_FIELD_COUNT:
-                row = row + [""] * (len(FIELDS) - LEGACY_FIELD_COUNT)
+            if len(row) in LEGACY_FIELD_COUNTS:
+                row = row + [""] * (len(FIELDS) - len(row))
             if len(row) != len(FIELDS):
                 continue
             try:

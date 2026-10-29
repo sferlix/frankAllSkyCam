@@ -6,7 +6,7 @@
 
 import os.path, time, datetime
 from configparser import ConfigParser
-from frankAllSkyCam import fileManager
+from frankAllSkyCam import fileManager, capturehealth
 import subprocess
 
 
@@ -39,6 +39,10 @@ def main():
   print("The file is " + str(secs) + " secs old (" + str(minutes) + " minutes)")
 
   if minutes>maxMinutes:
+     if capturehealth.reboot_already_tried(logFolder):
+        # the camera kept failing after the last reboot: a hardware fault, not a stuck system
+        print("camera still failing after a reboot - not rebooting again (see capture.log)")
+        return
      print("rebooting...")
      os.system("sudo reboot")
   return
