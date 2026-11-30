@@ -254,3 +254,54 @@ def test_longer_moonlit_exposure_does_not_change_the_display_brightness(tmp_path
     a = ds.stretch(_frame((ref, ref, ref)), 0.25, np.ones(3))
     b = ds.stretch(_frame((long_bg, long_bg, long_bg)), 0.25, np.ones(3), reference=ds.reference_background(2.5))
     assert abs(int(a[0, 0, 0]) - int(b[0, 0, 0])) <= 2
+
+
+def test_moonlit_local_contrast_raises_cloud_contrast_and_is_off_at_zero():
+    yy, xx = np.mgrid[:240, :320]
+    cloud = 60 + 12 * np.exp(-((xx - 160) ** 2 + (yy - 120) ** 2) / (2 * 40.0 ** 2))   # a faint lit cloud
+    img = np.repeat(cloud[..., None], 3, axis=2).astype(np.uint8)
+    assert np.array_equal(ds.moonlit_local_contrast(img, 0.0), img)
+    out = ds.moonlit_local_contrast(img, 0.6).astype(int)
+    assert out[..., 1].std() > 1.3 * img[..., 1].astype(int).std()
+
+
+def test_moonlit_edge_dim_darkens_only_beyond_the_radius():
+    img = np.full((768, 1024, 3), 100, np.uint8)
+    out = ds.moonlit_edge_dim(img, 0.41, 1.0)
+    assert out[384, 512].tolist() == [100, 100, 100]
+    assert out[384, 5].max() == round(100 * ds.MOONLIT_EDGE_KEEP)
+    assert np.array_equal(ds.moonlit_edge_dim(img, 0.0, 1.0), img)
+    assert np.array_equal(ds.moonlit_edge_dim(img, 0.41, 0.0), img)
+
+
+def test_moonlit_contrast_and_edge_dim_only_under_the_moon(tmp_path):
+    rng = np.random.default_rng(1)
+    base = np.clip(rng.normal(32, 3, (768, 1024, 3)), 0, 255).astype(np.uint8)
+    outs = {}
+    for name, mb in (("dark", 0.0), ("moon", 0.2)):
+        for opt in (False, True):
+            p = tmp_path / f"{name}{opt}.jpg"
+            cv2.imwrite(str(p), base)
+            kw = dict(moonlit_contrast=0.6, moonlit_edge_radius=0.41) if opt else {}
+            ds.applyToFile(str(p), str(tmp_path), 0.15, sun_alt=-30.0, now=0, moon_brightness=mb, **kw)
+            outs[(name, opt)] = cv2.imread(str(p)).astype(int)
+    assert np.abs(outs[("dark", True)] - outs[("dark", False)]).max() <= 1
+    assert outs[("moon", True)][384, 5].mean() < outs[("moon", False)][384, 5].mean()
+
+
+def test_row_lines_are_removed_but_sky_gradient_and_stars_stay():
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[:256, :512]
+    sky = 40 + 20 * yy / 256.0 + 10 * np.sin(xx / 60.0)
+    lines = np.zeros_like(sky)
+    lines[:, 256:] = rng.normal(0, 1.5, (256, 1))            # lines on the right half only
+    img = np.repeat((sky + lines)[..., None], 3, axis=2)
+    img[100:103, 100:103] = 200                               # a star
+    img = np.clip(img + 0.5, 0, 255).astype(np.uint8)
+    out = ds.remove_row_lines(img).astype(np.float32)
+    def row_lines(a):
+        g = a[:, 300:500, 1].astype(np.float32)
+        return (g - cv2.blur(g, (1, 5))).mean(axis=1)[5:-5].std()
+    assert row_lines(out) < 0.4 * row_lines(img)
+    assert abs(out[20:236, 20:236, 1].mean() - img[20:236, 20:236, 1].mean()) < 0.3
+    assert out[101, 101, 1] > 190

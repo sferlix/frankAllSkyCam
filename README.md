@@ -300,8 +300,12 @@ Straight out of the camera, a night frame is dark (the sky background sits aroun
 [night_display]
 night_stretch = 0.15          # brightness a typical night sky background is lifted to; 0 keeps frames as captured
 night_stretch_moonlit = 0.25  # the same under a bright Moon, so moonlit clouds are easier to recognise
+moonlit_contrast = 0          # under the Moon: local contrast (0-1) that brings out moonlit clouds; 0 = off
+moonlit_edge_radius = 0       # under the Moon: dim the dome edge and lens barrel beyond this radius; 0 = off
 night_neutral_sky = True      # balance the night sky colour (cool grey, or blue under the Moon)
 ```
+
+`moonlit_contrast` and `moonlit_edge_radius` are off by default. Under a bright Moon, `moonlit_contrast = 0.6` makes the texture of thin moonlit cloud easier to see, and `moonlit_edge_radius` dims the ring of moonlight reflected by the dome and lens barrel near the frame edge. The radius is a fraction of the image width, measured from the centre: set it a little inside your horizon circle (e.g. `0.41`). Both fade in with the Moon's brightness and only change the saved image, never the measurements. The saved night image also has the sensor's fine horizontal lines removed, and every published image, day and night, is written at JPEG quality 95 with full colour resolution (about 250 kB at 1024x768), so smooth skies show no banding.
 
 If the section is missing, these defaults apply, except `night_stretch_moonlit`: when it is not set, moonlit frames use `night_stretch` (new installs get 0.25; on an existing install add the line yourself). The moonlit value is reached gradually as the Moon rises and brightens the sky; values above about 0.3 can bring out reflections inside the dome. The same curve is used for every frame, so timelapses don't flicker. During twilight the effect fades out, and it leaves a frame untouched when its sky colour can't be balanced (deep blue twilight, where the red channel is already gone in the captured image).
 

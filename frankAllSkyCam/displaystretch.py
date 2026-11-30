@@ -12,6 +12,11 @@ after the cloud/star analysis and the exposure feedback, so no measurement sees 
    exposure_scale) lands on the configured brightness and hues hold;
    under the Moon the brightness rises toward a separate moonlit setting (moonlit_target),
    since the moonlit sky carries enough signal to show its clouds brighter;
+ - optionally, under the Moon, a mild local contrast on brightness (moonlit_contrast) that
+   brings out moonlit clouds, and a dimming beyond a radius (moonlit_edge_radius) of the
+   lens barrel and dome edge the Moon lights up; both rise with the Moon like the brightness;
+ - the sensor's fine horizontal lines (row offsets that change from frame to frame and along
+   the row) removed first, strip by strip, since the stretch makes them visible on a smooth sky;
  - colour noise smoothed and saturation lowered slightly, and colour faded on features much
    brighter than the sky (stars), whose colour at this scale is mostly debayer artefact;
  - the brightness grain the stretch lifts with the sky smoothed by non-local means, except
@@ -70,7 +75,14 @@ MOON_FULL_BRIGHTNESS = 0.025
 # the background brightness moves from the night setting to the moonlit one as the Moon
 # brightens (starscalc.moon_sky_brightness), reaching it at this value
 MOONLIT_STRETCH_FULL_BRIGHTNESS = 0.1
+MOONLIT_CONTRAST_CLIP = 1.5      # CLAHE clip limit and tiles per side of the moonlit local contrast
+MOONLIT_CONTRAST_TILES = 4
+MOONLIT_EDGE_FADE = 0.03         # dimming ramps in over this fraction of the image width ...
+MOONLIT_EDGE_KEEP = 0.25         # ... down to this share of the brightness
 
+ROW_LINE_STRIP_PX = 128          # row offsets are measured in vertical strips this wide (half overlap)
+ROW_LINE_KERNEL = 5              # ... as the median of the pixels' excess over this many rows around them
+ROW_LINE_GRAY = (8, 230)         # pixels outside this range (frame border, Moon, lights) are not used
 CHROMA_SIGMA_PX = 1.5            # colour (not brightness) smoothing
 SATURATION = 0.85
 HIGHLIGHT_FADE_ABOVE = 40.0      # luma above the sky background where colour is faded to ...
@@ -163,6 +175,38 @@ def stretch_target(target, moonlit_target, moon_brightness):
     return target + w * (moonlit_target - target)
 
 
+def moonlit_weight(moon_brightness):
+    # 0 without the Moon .. 1 from MOONLIT_STRETCH_FULL_BRIGHTNESS up
+    if not moon_brightness or moon_brightness <= 0:
+        return 0.0
+    return min(1.0, moon_brightness / MOONLIT_STRETCH_FULL_BRIGHTNESS)
+
+
+def moonlit_local_contrast(image, amount):
+    # brightness blended amount (0..1) of the way toward its CLAHE; colour untouched
+    if amount <= 0:
+        return image
+    ycc = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    y = ycc[..., 0]
+    eq = cv2.createCLAHE(MOONLIT_CONTRAST_CLIP, (MOONLIT_CONTRAST_TILES, MOONLIT_CONTRAST_TILES)).apply(y)
+    ycc[..., 0] = np.clip(y.astype(np.float32) + np.float32(amount) * (eq.astype(np.float32) - y) + 0.5,
+                          0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+
+
+def moonlit_edge_dim(image, radius, strength):
+    # image dimmed beyond radius (fraction of the width, from the image centre), ramping over
+    # MOONLIT_EDGE_FADE to MOONLIT_EDGE_KEEP of its brightness; strength 0..1 scales the effect
+    if radius <= 0 or strength <= 0:
+        return image
+    h, w = image.shape[:2]
+    yy, xx = np.ogrid[:h, :w]
+    r = np.sqrt((xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2) / w
+    ramp = np.clip((r - radius) / MOONLIT_EDGE_FADE, 0.0, 1.0)
+    factor = 1.0 - np.float32(strength) * (1.0 - MOONLIT_EDGE_KEEP) * ramp
+    return np.clip(image.astype(np.float32) * factor[..., None] + 0.5, 0, 255).astype(np.uint8)
+
+
 def neutral_gains(bg, target=SKY_TARGET_BGR):
     # linear-light gains that bring the sky background bg (as sky_background() returns it) to
     # target at its own luminance, scaled by neutral_strength
@@ -221,8 +265,49 @@ def _denoise_keeping_stars(luma, sky):
     return np.clip(smooth + keep * (y - smooth) + 0.5, 0, 255).astype(np.uint8)
 
 
-def stretch(image, target, gains, fade=1.0, reference=REFERENCE_BACKGROUND):
-    # the displayed frame (uint8 BGR) for image (uint8 BGR); gains apply in linear light
+def row_line_offsets(image):
+    # per-pixel offset of the sensor's horizontal lines (float32, rows x columns): in each
+    # vertical strip, the median along the row of the pixels' excess over the rows around them,
+    # interpolated across strips; cloud and stars are not aligned with a whole strip row
+    g = image.astype(np.float32).mean(axis=2) if image.ndim == 3 else image.astype(np.float32)
+    h, w = g.shape
+    excess = g - cv2.blur(g, (1, ROW_LINE_KERNEL))
+    valid = (g > ROW_LINE_GRAY[0]) & (g < ROW_LINE_GRAY[1])
+    excess[~valid] = np.nan
+    step = ROW_LINE_STRIP_PX // 2
+    centres, offsets = [], []
+    for x0 in range(0, w, step):
+        x1 = min(x0 + ROW_LINE_STRIP_PX, w)
+        strip = excess[:, x0:x1]
+        enough = valid[:, x0:x1].sum(axis=1) >= (x1 - x0) // 4
+        with np.errstate(all='ignore'):
+            o = np.nanmedian(np.where(enough[:, None], strip, 0.0), axis=1)
+        centres.append((x0 + x1) / 2.0)
+        offsets.append(np.nan_to_num(o))
+        if x1 == w:
+            break
+    offsets = np.array(offsets, dtype=np.float32).T                  # rows x strips
+    if len(centres) == 1:
+        return np.repeat(offsets, w, axis=1)
+    xs = np.arange(w, dtype=np.float32)
+    idx = np.clip(np.searchsorted(centres, xs) - 1, 0, len(centres) - 2)
+    c = np.asarray(centres, dtype=np.float32)
+    t = np.clip((xs - c[idx]) / (c[idx + 1] - c[idx]), 0.0, 1.0)
+    return offsets[:, idx] * (1.0 - t) + offsets[:, idx + 1] * t
+
+
+def remove_row_lines(image):
+    # image (uint8 BGR) without the sensor's fine horizontal lines
+    off = row_line_offsets(image)
+    return np.clip(image.astype(np.float32) - off[..., None] + 0.5, 0, 255).astype(np.uint8)
+
+
+def stretch(image, target, gains, fade=1.0, reference=REFERENCE_BACKGROUND, contrast=0.0, edge_radius=0.0,
+            edge_strength=0.0):
+    # the displayed frame (uint8 BGR) for image (uint8 BGR); gains apply in linear light;
+    # contrast, edge_radius and edge_strength: moonlit_local_contrast and moonlit_edge_dim
+    original = image
+    image = remove_row_lines(image)
     linear = _TO_LINEAR_LUT[image] * np.asarray(gains, dtype=np.float32)
     encoded = to_encoded(linear)
     luma = encoded @ LUMA_BGR.astype(np.float32)
@@ -231,8 +316,9 @@ def stretch(image, target, gains, fade=1.0, reference=REFERENCE_BACKGROUND):
     out = encoded * scale
     peak = np.maximum(out.max(axis=2, keepdims=True), 1.0)  # a channel over 1 scales all three
     out = np.clip((out / peak) * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    out = _calm_colour(out, _sky_pixels(image)).astype(np.float32)
-    original = image.astype(np.float32)
+    out = _calm_colour(out, _sky_pixels(image))
+    out = moonlit_edge_dim(moonlit_local_contrast(out, contrast), edge_radius, edge_strength).astype(np.float32)
+    original = original.astype(np.float32)
     blended = original + np.float32(fade) * (out - original)
     return np.clip(blended + 0.5, 0, 255).astype(np.uint8)
 
@@ -258,11 +344,13 @@ def _running_background(app_path, bg, now, weight=COLOUR_AVERAGE_WEIGHT):
 
 
 def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None, now=None, moon_brightness=None,
-                moonlit_target=None, exposure_scale=1.0):
+                moonlit_target=None, exposure_scale=1.0, moonlit_contrast=0.0, moonlit_edge_radius=0.0):
     # stretches the saved frame in place; never raises, leaves the file untouched on failure.
     # target 0 disables it, also under the Moon. exposure_scale: how many times longer than the
     # night target's exposure the frame was exposed (autoexposure moonlit target), so the
-    # display brightness does not depend on it. Returns True when the file was rewritten.
+    # display brightness does not depend on it. moonlit_contrast (0..1) and moonlit_edge_radius
+    # (fraction of the width, 0 = off) apply under the Moon, rising with it like moonlit_target.
+    # Returns True when the file was rewritten.
     try:
         fade = sun_fade(sun_alt)
         if target <= 0 or fade <= 0:
@@ -284,8 +372,9 @@ def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None,
                 fade *= neutral_strength(bg)
                 if fade <= 0:
                     return False
+        moon_w = moonlit_weight(moon_brightness)
         out = stretch(image, stretch_target(target, moonlit_target, moon_brightness), gains, fade,
-                      reference_background(exposure_scale))
+                      reference_background(exposure_scale), moon_w * moonlit_contrast, moonlit_edge_radius, moon_w)
         root, ext = os.path.splitext(jpg_file_name)
         tmp = root + ".stretch" + ext
         try:

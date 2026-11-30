@@ -122,6 +122,10 @@ night_stretch = config.getfloat('night_display', 'night_stretch', fallback=0.15)
 # without the key a moonlit sky is stretched like a dark one
 night_stretch_moonlit = config.getfloat('night_display', 'night_stretch_moonlit', fallback=night_stretch)
 night_neutral_sky = config.getboolean('night_display', 'night_neutral_sky', fallback=True)
+# under the Moon: local contrast (0..1) and dimming beyond a radius (fraction of the image
+# width, 0 = off) of the lit lens barrel and dome edge
+night_moonlit_contrast = config.getfloat('night_display', 'moonlit_contrast', fallback=0.0)
+night_moonlit_edge_radius = config.getfloat('night_display', 'moonlit_edge_radius', fallback=0.0)
 
 isFTP = str(config['ftp']['isFTP'])=='True'
 FTP_server = str(config['ftp']['FTP_server'])
@@ -433,7 +437,9 @@ def _run():
                                      moon_brightness=starscalc.moon_sky_brightness(
                                         data.get("moonAlt"), data.get("moonIllumination")),
                                      moonlit_target=night_stretch_moonlit,
-                                     exposure_scale=1.0 / analysis_brightness_scale)
+                                     exposure_scale=1.0 / analysis_brightness_scale,
+                                     moonlit_contrast=night_moonlit_contrast,
+                                     moonlit_edge_radius=night_moonlit_edge_radius)
 
 
        photo = drawtext.printWatermark(data, jpg_file_name, font_size, font_color, sqm_le, rotation, text_positions, extra_text)
@@ -450,7 +456,7 @@ def _run():
 
        print(images)
        photo = logos.imagesPaste(images, photo)
-       photo.save(jpg_file_name, "jpeg")
+       photo.save(jpg_file_name, "jpeg", **logos.JPEG_SAVE_OPTIONS)
 
        #generate /update alive.txt to say we are still alive
        textcommand = "touch " + logFolder +  "/alive.txt"

@@ -203,3 +203,83 @@ def test_starry_correction_only_where_the_moon_leaves_stars_and_once_calibrated(
     assert sc._starry_correction(100.0, 0.5, 0.3, cal) == 100.0          # bright Moon: no stars to judge by
     assert sc._starry_correction(100.0, None, 0.0, cal) == 100.0
     assert sc._starry_correction(100.0, 0.5, 0.0, dict(cal, clear_starry_fraction=None)) == 100.0
+
+
+# --- starless floor ----------------------------------------------------------------
+
+STARLESS_CAL = dict(clear_rate=0.6861, moon_rate_coeff=15.279, clear_starry_fraction=0.98)
+
+
+def test_starless_floor_reads_a_moonlit_sky_without_stars_as_overcast():
+    # Moon at 0.2: a clear sky still shows about 0.98 * (0.69 / 3.74) ** 0.5 = 0.42 starry share
+    assert sc._starless_floor(60.0, 0.0, 0.2, STARLESS_CAL) == 100.0
+    assert sc._starless_floor(60.0, 0.4, 0.2, STARLESS_CAL) == 0.0       # stars as a clear sky
+    assert 0.0 < sc._starless_floor(60.0, 0.06, 0.2, STARLESS_CAL) < 100.0
+
+
+def test_starless_floor_needs_cloud_from_the_other_signals():
+    # a clear sky under a nearly full Moon shows almost no star peaks: no floor at low cloud
+    assert sc._starless_floor(0.0, 0.0, 0.6, STARLESS_CAL) == 0.0
+    assert sc._starless_floor(24.0, 0.0, 0.2, STARLESS_CAL) == 0.0
+
+
+def test_starless_floor_off_without_calibrated_starry_share_or_measurement():
+    assert sc._starless_floor(60.0, 0.0, 0.2, dict(STARLESS_CAL, clear_starry_fraction=None)) == 0.0
+    assert sc._starless_floor(60.0, None, 0.2, STARLESS_CAL) == 0.0
+    # too bright a Moon for any stars to be expected
+    assert sc._starless_floor(60.0, 0.0, 50.0, STARLESS_CAL) == 0.0
+
+
+# --- moonlit star check --------------------------------------------------------------
+
+def _star_frame():
+    img = np.full((200, 200, 3), 40, np.uint8)
+    sky = np.zeros((200, 200), np.uint8)
+    sky[:, :150] = 255
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return img, gray, sky
+
+
+def _residual(gray):
+    small = cv2.GaussianBlur(gray, (0, 0), sigmaX=sc.STAR_SMALL_SIGMA)
+    large = cv2.GaussianBlur(gray, (0, 0), sigmaX=sc.STAR_LARGE_SIGMA)
+    return np.clip(small.astype(np.float64) - large.astype(np.float64), 0, None)
+
+
+def test_moonlit_check_keeps_a_white_star_inside_the_sky():
+    img, _, sky = _star_frame()
+    img[99:102, 59:62] = 140
+    keep = sc._moonlit_star_check(img, _residual(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)), sky)
+    assert keep((60.0, 100.0))
+
+
+def test_moonlit_check_drops_edge_faint_and_single_channel_peaks():
+    img, _, sky = _star_frame()
+    img[99:102, 144:147] = 140                 # 4 px from the sky edge
+    img[49:52, 59:62] = 46                     # faint
+    img[149:152, 59:62, 2] = 255               # red channel only
+    keep = sc._moonlit_star_check(img, _residual(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)), sky)
+    assert not keep((145.0, 100.0))
+    assert not keep((60.0, 50.0))
+    assert not keep((60.0, 150.0))
+
+
+def test_star_counts_apply_the_moonlit_check_only_when_given_the_frame():
+    img, _, sky = _star_frame()
+    for y, x in ((40, 40), (100, 60), (160, 100)):
+        img[y - 1:y + 2, x - 1:x + 2] = 140
+    img[99:102, 144:147] = 140
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    _, plain = sc._star_counts(gray, sky, 20, 0.5)
+    _, moonlit = sc._star_counts(gray, sky, 20, 0.5, moonlit_img=img)
+    assert plain == 4 and moonlit == 3
+
+
+def test_moonlit_check_drops_specks_on_lit_cloud_texture():
+    rng = np.random.default_rng(5)
+    img, _, sky = _star_frame()
+    cloud = cv2.GaussianBlur(rng.normal(0, 40, (200, 200)).astype(np.float32), (0, 0), 4)
+    img = np.clip(img.astype(np.float32) + cloud[..., None], 0, 255).astype(np.uint8)
+    img[99:102, 59:62] = np.clip(img[99:102, 59:62].astype(int) + 100, 0, 255).astype(np.uint8)
+    keep = sc._moonlit_star_check(img, _residual(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)), sky)
+    assert not keep((60.0, 100.0))

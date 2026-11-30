@@ -63,10 +63,10 @@ def test_stars_are_counted_on_the_captured_frame(tmp_path, monkeypatch):
     seen = {}
     real = sc._star_counts
 
-    def spy(gray, sky, mc, sens, gate_gray=None):
+    def spy(gray, sky, mc, sens, gate_gray=None, **kw):
         seen["star_mean"] = float(gray.mean())
         seen["gate_mean"] = float(gate_gray.mean())
-        return real(gray, sky, mc, sens, gate_gray=gate_gray)
+        return real(gray, sky, mc, sens, gate_gray=gate_gray, **kw)
     monkeypatch.setattr(sc, "_star_counts", spy)
     long = _sky(60)
     _analyse(tmp_path, long, 10.0, 0.4)

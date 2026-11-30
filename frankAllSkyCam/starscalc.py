@@ -170,6 +170,36 @@ STARRY_WEIGHT = 0.5
 STARRY_EXPECTED_LOW = 0.3
 STARRY_EXPECTED_HIGH = 0.7
 
+# starless floor (moon model only): a clear sky under this Moon shows a starry share of about
+# clear_starry_fraction * (clear_rate / clear-sky rate) ** STARLESS_VISIBILITY_EXP. Where that
+# share is at least STARLESS_MIN_EXPECTED and the other signals already read at least
+# STARLESS_MIN_CLOUD, a sky with almost no starry squares is overcast: the floor is 100% at
+# STARLESS_FULL_REL of the expected share or less and 0 at STARLESS_NONE_REL. The cloud gate
+# keeps a clear sky under a nearly full Moon, which shows almost no star peaks, clear.
+STARLESS_VISIBILITY_EXP = 0.5
+STARLESS_MIN_EXPECTED = 0.25
+STARLESS_FULL_REL = 0.05
+STARLESS_NONE_REL = 0.25
+STARLESS_MIN_CLOUD = 25.0
+
+# star candidates under the Moon (moon_brightness at or above MOONLIT_STAR_MIN_MOON_BRIGHTNESS):
+# moonlit tree and horizon edges and faint noise pass the star test, so a candidate must also
+# lie MOONLIT_STAR_MIN_EDGE_PX inside the sky, peak at least MOONLIT_STAR_MIN_PEAK above the
+# smoothed sky, show in all three colour channels (weakest channel peak at least
+# MOONLIT_STAR_MIN_CHANNEL_RATIO of the strongest) and stand on a smooth sky: lit cloud texture
+# yields star-like specks, so the cloud-scale structure (the frame with its stars removed by a
+# MOONLIT_STAR_CLOUD_MEDIAN_PX median, blurred by MOONLIT_STAR_CLOUD_SIGMAS, difference) around
+# it may vary by at most
+# MOONLIT_STAR_MAX_CLOUD_TEXTURE (std, gray levels) over a MOONLIT_STAR_CLOUD_WINDOW square
+MOONLIT_STAR_MIN_MOON_BRIGHTNESS = 0.03
+MOONLIT_STAR_MIN_EDGE_PX = 12
+MOONLIT_STAR_MIN_PEAK = 9.0
+MOONLIT_STAR_MIN_CHANNEL_RATIO = 0.5
+MOONLIT_STAR_CLOUD_MEDIAN_PX = 5
+MOONLIT_STAR_CLOUD_SIGMAS = (3.0, 20.0)
+MOONLIT_STAR_CLOUD_WINDOW = 31
+MOONLIT_STAR_MAX_CLOUD_TEXTURE = 1.4
+
 
 def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_contrasto=25, exposure_secs=None, twilight_isp_mode=False, twilight_fixed_shutter_band=False, skip_star_detection=False, sun_alt_deg=None, moon_factor=None, moon_brightness=None, night_calibration=None, features=None, brightness_scale=None):
     """
@@ -222,6 +252,7 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
         return 0, 100.0
 
     star_gray = None
+    star_img = img
     if brightness_scale is not None and 0 < brightness_scale < 1:
         # stars keep the longer exposure's signal; everything else sees the reference brightness
         star_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -258,7 +289,9 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
     if skip_star_detection:
         star_count = None
     else:
-        declustered_count, all_count = _star_counts(star_gray, sky_eroded, min_contrasto, sensibilita, gate_gray=gray)
+        moonlit = moon_brightness is not None and moon_brightness >= MOONLIT_STAR_MIN_MOON_BRIGHTNESS
+        declustered_count, all_count = _star_counts(star_gray, sky_eroded, min_contrasto, sensibilita, gate_gray=gray,
+                                                    moonlit_img=star_img if moonlit else None)
         dense_stars_are_real = calibrated and moon_brightness < STAR_DECLUSTER_MIN_MOON_BRIGHTNESS
         star_count = all_count if dense_stars_are_real else declustered_count
     if twilight_fixed_shutter_band:
@@ -290,6 +323,8 @@ def analyze_sky_robust(image_path, diametro_rapporto=0.75, sensibilita=0.5, min_
             cloud_cover = round(max(cloud_cover, 100.0 * haze_cover), 1)
         cloud_cover = round(max(cloud_cover, floor), 1)
         if calibrated and exposure_known:
+            cloud_cover = round(max(cloud_cover, _starless_floor(cloud_cover, starry, moon_brightness,
+                                                                 night_calibration)), 1)
             cloud_cover = _starry_correction(cloud_cover, starry, moon_brightness, night_calibration)
 
     print("end of starscalc. Stars =" + ("skipped" if star_count is None else str(star_count)) +
@@ -409,6 +444,20 @@ def _starry_correction(cloud_cover, starry, moon_brightness, cal):
         return cloud_cover
     starless_cover = 100.0 * (1.0 - min(starry / clear_starry, 1.0))
     return round((1.0 - weight) * cloud_cover + weight * starless_cover, 1)
+
+
+def _starless_floor(cloud_cover, starry, moon_brightness, cal):
+    # minimum cloud cover (0-100) from a sky without the star peaks a clear sky shows under this
+    # Moon; 0.0 when the other signals read little cloud or the starry share is not calibrated
+    # (see STARLESS_*)
+    clear_starry = cal.get('clear_starry_fraction')
+    if starry is None or not clear_starry or cloud_cover < STARLESS_MIN_CLOUD:
+        return 0.0
+    expected = clear_starry * (cal['clear_rate'] / _clear_sky_rate(moon_brightness, cal)) ** STARLESS_VISIBILITY_EXP
+    if expected < STARLESS_MIN_EXPECTED:
+        return 0.0
+    rel = starry / expected
+    return 100.0 * _clip01((STARLESS_NONE_REL - rel) / (STARLESS_NONE_REL - STARLESS_FULL_REL))
 
 
 def _star_deficit_floor(star_count, source_found, sun_alt_deg, moon_factor):
@@ -592,9 +641,11 @@ def _find_stars(gray, sky_mask, min_contrasto, sensibilita):
     return _star_counts(gray, sky_mask, min_contrasto, sensibilita)[0]
 
 
-def _star_counts(gray, sky_mask, min_contrasto, sensibilita, gate_gray=None):
+def _star_counts(gray, sky_mask, min_contrasto, sensibilita, gate_gray=None, moonlit_img=None):
     # (count with declustering, count without); both pass the cloud-texture gate, which is
-    # judged on gate_gray (default gray): the frame at the brightness its thresholds assume
+    # judged on gate_gray (default gray): the frame at the brightness its thresholds assume.
+    # With moonlit_img (the BGR frame gray comes from) candidates also pass the moonlit
+    # checks (see MOONLIT_STAR_*)
     small = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_SMALL_SIGMA)
     large = cv2.GaussianBlur(gray, (0, 0), sigmaX=STAR_LARGE_SIGMA)
     residual = np.clip(small.astype(np.float64) - large.astype(np.float64), 0, None)
@@ -634,6 +685,10 @@ def _star_counts(gray, sky_mask, min_contrasto, sensibilita, gate_gray=None):
     if not candidates:
         return 0, 0
     survivors = _decluster(candidates, gray.shape)
+    if moonlit_img is not None:
+        keep = _moonlit_star_check(moonlit_img, residual, sky_mask)
+        candidates = [p for p in candidates if keep(p)]
+        survivors = [p for p in survivors if keep(p)]
 
     cloud_grid, cell_h, cell_w = _cloud_texture_grid(
         gray if gate_gray is None else gate_gray, sky_mask, STAR_CLOUD_GATE_GRID_ROWS, STAR_CLOUD_GATE_GRID_COLS
@@ -648,6 +703,32 @@ def _star_counts(gray, sky_mask, min_contrasto, sensibilita, gate_gray=None):
                 kept += 1
         return kept
     return gated(survivors), gated(candidates)
+
+
+def _moonlit_star_check(img, residual, sky_mask):
+    # predicate on a candidate (cx, cy): far enough inside the sky, bright enough, present in
+    # all three colour channels and on a smooth sky (see MOONLIT_STAR_*)
+    edge = cv2.distanceTransform((sky_mask == 255).astype(np.uint8), cv2.DIST_L2, 5)
+    gray = cv2.medianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), MOONLIT_STAR_CLOUD_MEDIAN_PX).astype(np.float32)
+    fine, coarse = MOONLIT_STAR_CLOUD_SIGMAS
+    structure = cv2.GaussianBlur(gray, (0, 0), sigmaX=fine) - cv2.GaussianBlur(gray, (0, 0), sigmaX=coarse)
+    win = (MOONLIT_STAR_CLOUD_WINDOW, MOONLIT_STAR_CLOUD_WINDOW)
+    mean = cv2.blur(structure, win)
+    texture = np.sqrt(np.maximum(cv2.blur(structure * structure, win) - mean * mean, 0.0))
+    channels = [cv2.GaussianBlur(img[:, :, c], (0, 0), sigmaX=STAR_SMALL_SIGMA).astype(np.float32) -
+                cv2.GaussianBlur(img[:, :, c], (0, 0), sigmaX=STAR_LARGE_SIGMA).astype(np.float32) for c in range(3)]
+    h, w = residual.shape
+
+    def keep(point):
+        x, y = int(round(point[0])), int(round(point[1]))
+        if not (0 <= x < w and 0 <= y < h) or edge[y, x] < MOONLIT_STAR_MIN_EDGE_PX:
+            return False
+        y0, y1, x0, x1 = max(y - 1, 0), y + 2, max(x - 1, 0), x + 2
+        if residual[y0:y1, x0:x1].max() < MOONLIT_STAR_MIN_PEAK or texture[y, x] > MOONLIT_STAR_MAX_CLOUD_TEXTURE:
+            return False
+        peaks = [float(c[y0:y1, x0:x1].max()) for c in channels]
+        return min(peaks) >= MOONLIT_STAR_MIN_CHANNEL_RATIO * max(max(peaks), 1e-3)
+    return keep
 
 
 def _decluster(candidates, shape):

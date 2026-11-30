@@ -6,6 +6,10 @@ from PIL import Image
 import numpy as np
 import os
 
+# the published frame: Pillow's default (quality 75, halved colour resolution) shows its
+# 8- and 16-pixel blocks once the night stretch has lifted a smooth sky
+JPEG_SAVE_OPTIONS = dict(quality=95, subsampling=0)
+
 def imagePaste(jpg_file_name, filename, x_pos, y_pos, rot_angle):
     homePath = os.path.expanduser("~") + "/frankAllSkyCam/"
     c_filename = homePath + filename
@@ -21,7 +25,7 @@ def imagePaste(jpg_file_name, filename, x_pos, y_pos, rot_angle):
 
     background = Image.open(jpg_file_name)
     background.paste(comp, (x_pos,y_pos), comp.convert('RGBA') )
-    background.save(jpg_file_name,"jpeg")
+    background.save(jpg_file_name, "jpeg", **JPEG_SAVE_OPTIONS)
     return
 
 

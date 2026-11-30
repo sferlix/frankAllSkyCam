@@ -69,6 +69,11 @@ night_stretch = 0.15
 # the same brightness for a moonlit sky, reached once the Moon is well up; the moonlit
 # sky has signal to spare, so its clouds show better brighter
 night_stretch_moonlit = 0.25
+# under the Moon: local contrast (0-1) that brings out moonlit clouds, 0 = off
+moonlit_contrast = 0
+# under the Moon: dim the lens barrel and dome edge the Moon lights up, beyond this radius
+# (fraction of the image width, from the centre; about the horizon circle minus a margin), 0 = off
+moonlit_edge_radius = 0
 # grey-balance the night sky colour on the saved image
 night_neutral_sky = True
 
