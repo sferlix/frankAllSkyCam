@@ -158,12 +158,14 @@ def neutral_strength(bg):
     return float(np.clip((weakest - NEUTRAL_MIN_CHANNEL) / (NEUTRAL_FULL_CHANNEL - NEUTRAL_MIN_CHANNEL), 0.0, 1.0))
 
 
-def sky_target(moon_brightness):
-    # the colour (BGR, relative, linear light) the sky is balanced to under this Moon
+def sky_target(moon_brightness, coolness=0.0):
+    # the colour (BGR, relative, linear light) the sky is balanced to under this Moon;
+    # coolness moves the dark-sky target from red toward blue by that much
     w = 0.0
     if moon_brightness and moon_brightness > 0:
         w = min(1.0, moon_brightness / MOON_FULL_BRIGHTNESS)
-    return SKY_TARGET_BGR + w * (MOON_TARGET_BGR - SKY_TARGET_BGR)
+    dark = SKY_TARGET_BGR + np.float64(coolness) * np.array([1.0, 0.0, -1.0])
+    return dark + w * (MOON_TARGET_BGR - dark)
 
 
 def stretch_target(target, moonlit_target, moon_brightness):
@@ -344,12 +346,14 @@ def _running_background(app_path, bg, now, weight=COLOUR_AVERAGE_WEIGHT):
 
 
 def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None, now=None, moon_brightness=None,
-                moonlit_target=None, exposure_scale=1.0, moonlit_contrast=0.0, moonlit_edge_radius=0.0):
+                moonlit_target=None, exposure_scale=1.0, moonlit_contrast=0.0, moonlit_edge_radius=0.0,
+                sky_coolness=0.0):
     # stretches the saved frame in place; never raises, leaves the file untouched on failure.
     # target 0 disables it, also under the Moon. exposure_scale: how many times longer than the
     # night target's exposure the frame was exposed (autoexposure moonlit target), so the
     # display brightness does not depend on it. moonlit_contrast (0..1) and moonlit_edge_radius
     # (fraction of the width, 0 = off) apply under the Moon, rising with it like moonlit_target.
+    # sky_coolness: see sky_target.
     # Returns True when the file was rewritten.
     try:
         fade = sun_fade(sun_alt)
@@ -365,7 +369,7 @@ def applyToFile(jpg_file_name, app_path, target, neutral_sky=True, sun_alt=None,
             bg = _running_background(app_path, sky_background(image), time.time() if now is None else now,
                                      1.0 if twilight else COLOUR_AVERAGE_WEIGHT)
             if neutral_sky:
-                gains = neutral_gains(bg, sky_target(moon_brightness))
+                gains = neutral_gains(bg, sky_target(moon_brightness, sky_coolness))
             # in twilight a sky whose colour cannot be balanced is left as captured:
             # stretching it would only brighten the colour cast
             if twilight:

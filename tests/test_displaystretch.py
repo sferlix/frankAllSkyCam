@@ -126,6 +126,22 @@ def test_sky_target_follows_the_moon():
     assert np.allclose(ds.sky_target(0.3), ds.MOON_TARGET_BGR)
 
 
+def test_sky_coolness_shifts_the_dark_sky_target_only():
+    assert np.allclose(ds.sky_target(0.0, 0.0), ds.SKY_TARGET_BGR)
+    assert np.allclose(ds.sky_target(0.0, 0.07), [1.15, 1.0, 0.85])
+    assert np.allclose(ds.sky_target(0.3, 0.07), ds.MOON_TARGET_BGR)
+
+
+def test_sky_coolness_reaches_the_file(tmp_path):
+    a = _write(tmp_path, (40, 32, 20), "a.jpg")
+    b = _write(tmp_path, (40, 32, 20), "b.jpg")
+    assert ds.applyToFile(a, str(tmp_path), 0.20, True, -40.0, now=1000.0)
+    os.remove(tmp_path / ds.STATE_FILE)
+    assert ds.applyToFile(b, str(tmp_path), 0.20, True, -40.0, now=1000.0, sky_coolness=0.07)
+    pa, pb = cv2.imread(a)[100, 100].astype(int), cv2.imread(b)[100, 100].astype(int)
+    assert pb[0] - pb[2] > pa[0] - pa[2]
+
+
 def test_moonlit_sky_turns_blue_and_the_moon_stays_white():
     sky = (32, 25, 11)                       # captured moonlit clear sky, BGR
     image = _frame(sky)

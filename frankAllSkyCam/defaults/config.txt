@@ -76,6 +76,9 @@ moonlit_contrast = 0
 moonlit_edge_radius = 0
 # grey-balance the night sky colour on the saved image
 night_neutral_sky = True
+# moves that balanced dark-sky colour toward blue; try 0.07 if haze lit by town lights
+# shows pink or orange zones. 0 = default colour
+night_sky_coolness = 0
 
 [timelapse]
 # if True, timelapse from sunset to sunrise will be generated  Otherwise, not.

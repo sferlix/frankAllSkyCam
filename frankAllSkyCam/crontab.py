@@ -41,6 +41,14 @@ if _esp_secs + 10 > night_interval_minutes * 60:
 # on a rerun and leaves unrelated user entries alone
 MARKER = "#frankAllSkyCam-managed"
 
+# this script reruns itself weekly (Monday 12:07, by day); each run plans the capture hours for
+# WINDOW_DAYS days, so the schedule always covers the days until the next run
+SELF_SCHEDULE = "7 12 * * 1"
+WINDOW_DAYS = 8
+# the night (every night_interval_minutes) begins when the Sun reaches this altitude
+NIGHT_SUN_ALT = '-12'
+CAPTURE_JOB = "python3 -m frankAllSkyCam >"
+
 def _captureLines(mat, ser, night_interval, log_folder):
     # capture schedule: every minute from hour mat to hour ser-1 (day), every night_interval
     # minutes from ser to mat-1 (night). The edges are guarded so an extreme-latitude dawn/dusk
@@ -49,54 +57,82 @@ def _captureLines(mat, ser, night_interval, log_folder):
     night = "*/" + str(night_interval)
     lines = []
     if mat <= ser - 1:
-        lines.append("*/1 " + str(mat) + "-" + str(ser - 1) + " * * *" + job)
-    lines.append(night + " " + str(ser) + "-23 * * *" + job)
+        lines.append("*/1 " + str(mat) + "-" + str(min(ser, 24) - 1) + " * * *" + job)
+    if ser <= 23:
+        lines.append(night + " " + str(ser) + "-23 * * *" + job)
     if mat >= 1:
         lines.append(night + " 0-" + str(mat - 1) + " * * * " + job)
     return lines
 
 
+def _localMinutes(ephem_date):
+    t = ephem.localtime(ephem_date)
+    return t.hour * 60 + t.minute
+
+
+def _duskDawnDays(lat, lon, start, days):
+    # for each of days days from start (a date): ("night", dusk, dawn) in local minutes of the
+    # day, ("none",) when the Sun stays above NIGHT_SUN_ALT, ("all",) when it stays below
+    result = []
+    for k in range(days):
+        day = start + timedelta(days=k)
+        site = ephem.Observer()
+        site.lat = lat
+        site.lon = lon
+        site.horizon = NIGHT_SUN_ALT
+        site.date = ephem.Date(datetime(day.year, day.month, day.day, 12))
+        try:
+            dusk = site.next_setting(ephem.Sun())
+            site.date = dusk
+            dawn = site.next_rising(ephem.Sun())
+            result.append(("night", _localMinutes(dusk), _localMinutes(dawn)))
+        except ephem.AlwaysUpError:
+            result.append(("none",))
+        except ephem.NeverUpError:
+            result.append(("all",))
+    return result
+
+
+def _nightHours(days):
+    # (mat, ser) for _captureLines covering every day in days (see _duskDawnDays): the night
+    # starts on the hour before the earliest dusk and ends on the hour after the latest dawn,
+    # so a long night exposure never runs in the every-minute schedule. ser 24: night starts
+    # at midnight; (0, 24): no night at all; (0, 0): night all day.
+    if any(d[0] == "all" for d in days):
+        return 0, 0
+    nights = [d for d in days if d[0] == "night"]
+    if not nights:
+        return 0, 24
+    # a dusk before noon is after midnight, at the end of the same evening
+    ser = min(min(d[1] if d[1] >= 720 else d[1] + 1440 for d in nights) // 60, 24)
+    mat = min(-(-max(d[2] for d in nights) // 60), ser)
+    return mat, ser
+
+
+def _existingSchedule(lines, command):
+    # the five schedule fields of the active (not commented-out) line running command, or None
+    for line in lines:
+        if not line.lstrip().startswith("#") and command in line:
+            return " ".join(line.split()[:5])
+    return None
+
+
+def _capturePaused(lines):
+    # True while the capture job is commented out (pauseCaptureJobs, a dark-frame session)
+    return any(line.lstrip().startswith("#") and CAPTURE_JOB in line for line in lines)
+
+
 def getTimes():
 
     try:
-       valori=["",""]
+       current = _currentCrontabLines()
+       if _capturePaused(current):
+          print("capture jobs are paused (dark-frame session?) - crontab left unchanged")
+          return
 
-       # get sun information>>> 
-       d = datetime.utcnow()
-
-       mySite=ephem.Observer()
-       mySite.lat=latitude
-       mySite.lon=longitude
-       mySite.date = ephem.Date(d)
-       mySite.horizon ='-12'
-       sun = ephem.Sun(mySite)
-
-       dawn = ephem.localtime(mySite.next_rising(sun))
-       dusk  = ephem.localtime(mySite.next_setting(sun))
-
- 
-       ''' 
-       sc = suncalc2.getTimes(datacalcolo, latitude, longitude)
-       s_set  = datetime.strptime(sc["sunset"],"%Y-%m-%d %H:%M:%S")
-       dusk_ = datetime.strptime(sc["dusk"],"%Y-%m-%d %H:%M:%S")
-       dawn_ = datetime.strptime(sc["dawn"],"%Y-%m-%d %H:%M:%S")
-       s_rise = datetime.strptime(sc["sunrise"],"%Y-%m-%d %H:%M:%S")
-
-       dawn = dawn_.astimezone(tz)
-       srise  = s_rise.astimezone(tz)
-       sset   = s_set.astimezone(tz)
-       dusk = dusk_.astimezone(tz)
-       '''
-
-       if dawn.minute > 30:
-          mat = dawn.hour + 1
-       else:
-          mat = dawn.hour
-
-       if dusk.minute > 30:
-          ser = dusk.hour + 1
-       else:
-          ser = dusk.hour
+       mat, ser = _nightHours(_duskDawnDays(latitude, longitude, datetime.now().date(), WINDOW_DAYS))
+       extraDataJob = appPath + "tools/generateExtraData.py"
+       extraDataSchedule = _existingSchedule(current, extraDataJob) or "*/5 * * * *"
 
        linesToAdd = readCrontab()
 
@@ -111,12 +147,12 @@ def getTimes():
               # generateExtraData.py lives in ~/frankAllSkyCam/tools/ (user-editable, not replaced by
               # upgrades), so it is invoked by absolute path rather than -m. It also switches the
               # dew heater.
-              f.write("*/5 * * * * python3 " + appPath + "tools/generateExtraData.py >" + logFolder + "/generateExtraData.log 2>&1 " + MARKER + "\n")
+              f.write(extraDataSchedule + " python3 " + extraDataJob + " >" + logFolder + "/generateExtraData.log 2>&1 " + MARKER + "\n")
               f.write("0 1 * * * python3 -m frankAllSkyCam.allskycamdelete >" + logFolder + "/allskycamdelete.log 2>&1 " + MARKER + "\n")
               f.write("50 7 * * * python3 -m frankAllSkyCam.startrail >" + logFolder + "/startrail.log 2>&1 " + MARKER + "\n")
               f.write("0 8 * * * python3 -m frankAllSkyCam.timelapse >" + logFolder + "/timelapse.log 2>&1 " + MARKER + "\n")
               f.write("0 */6 * * * python3 -m frankAllSkyCam.calculateEphem >" + logFolder + "/calculateEphem.log 2>&1 " + MARKER + "\n")
-              f.write("0 0 1 1 * python3 -m frankAllSkyCam.crontab >" + logFolder + "/crontab.log 2>&1 " + MARKER + "\n")
+              f.write(SELF_SCHEDULE + " python3 -m frankAllSkyCam.crontab >" + logFolder + "/crontab.log 2>&1 " + MARKER + "\n")
               f.close()
 
               # install the new file directly: crontab replaces the whole crontab atomically and

@@ -122,6 +122,8 @@ night_stretch = config.getfloat('night_display', 'night_stretch', fallback=0.15)
 # without the key a moonlit sky is stretched like a dark one
 night_stretch_moonlit = config.getfloat('night_display', 'night_stretch_moonlit', fallback=night_stretch)
 night_neutral_sky = config.getboolean('night_display', 'night_neutral_sky', fallback=True)
+# moves the balanced dark-sky colour from red toward blue (0 = default colour)
+night_sky_coolness = config.getfloat('night_display', 'night_sky_coolness', fallback=0.0)
 # under the Moon: local contrast (0..1) and dimming beyond a radius (fraction of the image
 # width, 0 = off) of the lit lens barrel and dome edge
 night_moonlit_contrast = config.getfloat('night_display', 'moonlit_contrast', fallback=0.0)
@@ -439,7 +441,8 @@ def _run():
                                      moonlit_target=night_stretch_moonlit,
                                      exposure_scale=1.0 / analysis_brightness_scale,
                                      moonlit_contrast=night_moonlit_contrast,
-                                     moonlit_edge_radius=night_moonlit_edge_radius)
+                                     moonlit_edge_radius=night_moonlit_edge_radius,
+                                     sky_coolness=night_sky_coolness)
 
 
        photo = drawtext.printWatermark(data, jpg_file_name, font_size, font_color, sqm_le, rotation, text_positions, extra_text)
