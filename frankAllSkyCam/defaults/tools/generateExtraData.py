@@ -449,7 +449,7 @@ def getData():
 
 
     print("collecting wind from 192.168.178.25...")
-    myWind = "Wind:" +  getShellyUniPlusXvoltage('192.168.178.25') + " Km/h\n"
+    myWind = "Wind:" + (getShellyUniPlusXvoltage('192.168.178.25') or "--") + " Km/h\n"
     print(myWind)
     
 
